@@ -32,6 +32,9 @@ typedef struct {
     uint32_t action;
     int32_t  saved_unpack_image_height;
     int32_t  clamped_height;
+    int32_t  saved_unpack_skip_images;
+    bool     clamp_image_height;
+    bool     clamp_skip_images;
 } ShieldAngleGuardDecision;
 
 #define SHIELD_TELEMETRY_MAGIC 0x574B534800030000ULL
@@ -63,8 +66,9 @@ ShieldAngleGuardDecision shield_angle_evaluate_upload(
     int32_t height,
     int32_t depth,
     int32_t actual_unpack_image_height,
+    int32_t actual_unpack_skip_images,
     bool    has_pixels,
-    bool    is_robust
+    bool    is_3d_cmd
 );
 uint64_t shield_angle_hit_count(void);
 

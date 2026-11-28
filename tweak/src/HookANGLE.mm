@@ -20,6 +20,7 @@ extern os_log_t shield_log(void);
 
 // OpenGL ES 3.0 constants
 static const uint32_t kGL_VERSION                     = 0x1F02u;
+static const uint32_t kGL_UNPACK_SKIP_IMAGES          = 0x806Du;
 static const uint32_t kGL_UNPACK_IMAGE_HEIGHT         = 0x806Eu;
 static const uint32_t kGL_PIXEL_UNPACK_BUFFER_BINDING = 0x88EFu;
 static const char    *kAngleImageSuffix               = "/libANGLE-shared.dylib";
@@ -112,7 +113,7 @@ static inline void run_with_angle_upload_guard(
     int32_t height,
     int32_t depth,
     const void *pixels,
-    bool is_robust,
+    bool is_3d_cmd,
     CallOrigFn &&call_orig
 ) {
     if (tls_in_angle_guard) {
@@ -122,7 +123,7 @@ static inline void run_with_angle_upload_guard(
 
     tls_in_angle_guard = true;
 
-    // Only ES 3.x / WebGL 2 contexts support GL_UNPACK_IMAGE_HEIGHT and PBO queries.
+    // Only ES 3.x / WebGL 2 contexts support GL_UNPACK_IMAGE_HEIGHT / GL_UNPACK_SKIP_IMAGES / PBO queries.
     // Skipping ES 2.0 / WebGL 1 and missing current contexts avoids spuriously
     // dirtying glGetError() with GL_INVALID_ENUM / GL_INVALID_OPERATION.
     if (orig_glGetString != NULL) {
@@ -139,42 +140,60 @@ static inline void run_with_angle_upload_guard(
     if (orig_glGetIntegerv != NULL) {
         orig_glGetIntegerv(kGL_UNPACK_IMAGE_HEIGHT, &actual_unpack_h);
     }
+    int32_t actual_skip_images = 0;
+    if (!is_3d_cmd) {
+        actual_skip_images = -1;
+        if (orig_glGetIntegerv != NULL) {
+            orig_glGetIntegerv(kGL_UNPACK_SKIP_IMAGES, &actual_skip_images);
+        }
+    }
 
     const ShieldAngleGuardDecision decision = shield_angle_evaluate_upload(
         width,
         height,
         depth,
         actual_unpack_h,
+        actual_skip_images,
         has_pixels,
-        is_robust
+        is_3d_cmd
     );
 
     if (decision.action == SHIELD_ANGLE_REJECT_INVALID_VALUE) {
         os_log_fault(shield_log(),
-                     "[CVE-2025-14174] Blocked invalid %{public}s (dims=%dx%dx%d, unpack_h=%d, robust=%d)",
-                     fn_name, width, height, depth, actual_unpack_h, (int)is_robust);
+                     "[CVE-2025-14174] Blocked invalid %{public}s (dims=%dx%dx%d, unpack_h=%d, skip_img=%d, is_3d=%d)",
+                     fn_name, width, height, depth, actual_unpack_h, actual_skip_images, (int)is_3d_cmd);
         tls_in_angle_guard = false;
         return;
     }
 
     if (decision.action == SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT) {
         if (orig_glPixelStorei != NULL) {
-            os_log_fault(shield_log(),
-                         "[CVE-2025-14174] Clamped GL_UNPACK_IMAGE_HEIGHT=%d -> %d in %{public}s (dims=%dx%dx%d, robust=%d)",
-                         decision.saved_unpack_image_height,
-                         decision.clamped_height,
-                         fn_name,
-                         width,
-                         height,
-                         depth,
-                         (int)is_robust);
-            orig_glPixelStorei(kGL_UNPACK_IMAGE_HEIGHT, decision.clamped_height);
+            os_log(shield_log(),
+                   "[CVE-2025-14174] Normalized 2D unpack state in %{public}s (dims=%dx%d, img_h=%d->0 [%d], skip_img=%d->0 [%d])",
+                   fn_name,
+                   width,
+                   height,
+                   decision.saved_unpack_image_height,
+                   (int)decision.clamp_image_height,
+                   decision.saved_unpack_skip_images,
+                   (int)decision.clamp_skip_images);
+            if (decision.clamp_image_height) {
+                orig_glPixelStorei(kGL_UNPACK_IMAGE_HEIGHT, decision.clamped_height);
+            }
+            if (decision.clamp_skip_images) {
+                orig_glPixelStorei(kGL_UNPACK_SKIP_IMAGES, 0);
+            }
             call_orig();
-            orig_glPixelStorei(kGL_UNPACK_IMAGE_HEIGHT, decision.saved_unpack_image_height);
+            if (decision.clamp_image_height) {
+                orig_glPixelStorei(kGL_UNPACK_IMAGE_HEIGHT, decision.saved_unpack_image_height);
+            }
+            if (decision.clamp_skip_images) {
+                orig_glPixelStorei(kGL_UNPACK_SKIP_IMAGES, decision.saved_unpack_skip_images);
+            }
         } else {
             os_log_fault(shield_log(),
-                         "[CVE-2025-14174] Blocked %{public}s: missing glPixelStorei to clamp GL_UNPACK_IMAGE_HEIGHT=%d",
-                         fn_name, decision.saved_unpack_image_height);
+                         "[CVE-2025-14174] Blocked %{public}s: missing glPixelStorei to normalize 2D unpack state",
+                         fn_name);
         }
         tls_in_angle_guard = false;
         return;
@@ -217,7 +236,7 @@ static void hooked_texImage3D(
     int32_t width, int32_t height, int32_t depth, int32_t border,
     uint32_t format, uint32_t type, const void *pixels
 ) {
-    run_with_angle_upload_guard("TexImage3D", width, height, depth, pixels, false, [&] {
+    run_with_angle_upload_guard("TexImage3D", width, height, depth, pixels, true, [&] {
         if (orig_texImage3D[Slot] != NULL) {
             orig_texImage3D[Slot](target, level, internalformat, width, height, depth, border, format, type, pixels);
         }
@@ -231,7 +250,7 @@ static void hooked_texSubImage3D(
     int32_t width, int32_t height, int32_t depth,
     uint32_t format, uint32_t type, const void *pixels
 ) {
-    run_with_angle_upload_guard("TexSubImage3D", width, height, depth, pixels, false, [&] {
+    run_with_angle_upload_guard("TexSubImage3D", width, height, depth, pixels, true, [&] {
         if (orig_texSubImage3D[Slot] != NULL) {
             orig_texSubImage3D[Slot](target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels);
         }
@@ -244,7 +263,7 @@ static void hooked_texImage2DRobust(
     int32_t width, int32_t height, int32_t border,
     uint32_t format, uint32_t type, int32_t bufSize, const void *pixels
 ) {
-    run_with_angle_upload_guard("TexImage2DRobustANGLE", width, height, 1, pixels, true, [&] {
+    run_with_angle_upload_guard("TexImage2DRobustANGLE", width, height, 1, pixels, false, [&] {
         if (orig_texImage2DRobust[Slot] != NULL) {
             orig_texImage2DRobust[Slot](target, level, internalformat, width, height, border, format, type, bufSize, pixels);
         }
@@ -258,7 +277,7 @@ static void hooked_texSubImage2DRobust(
     int32_t width, int32_t height,
     uint32_t format, uint32_t type, int32_t bufSize, const void *pixels
 ) {
-    run_with_angle_upload_guard("TexSubImage2DRobustANGLE", width, height, 1, pixels, true, [&] {
+    run_with_angle_upload_guard("TexSubImage2DRobustANGLE", width, height, 1, pixels, false, [&] {
         if (orig_texSubImage2DRobust[Slot] != NULL) {
             orig_texSubImage2DRobust[Slot](target, level, xoffset, yoffset, width, height, format, type, bufSize, pixels);
         }
@@ -388,7 +407,7 @@ static void try_install_angle_hooks_now(bool from_dyld_callback) {
         }
     }
 
-    if (sym_pixel_store == NULL || !has_any_upload) {
+    if (sym_get_str == NULL || sym_pixel_store == NULL || sym_get_int == NULL || !has_any_upload) {
         if (from_dyld_callback) {
             bool retry_expected = false;
             if (atomic_compare_exchange_strong(&g_angle_async_retry_scheduled, &retry_expected, true)) {

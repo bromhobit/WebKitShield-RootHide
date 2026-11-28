@@ -86,23 +86,25 @@ pub unsafe extern "C" fn shield_angle_supports_unpack_queries(version: *const c_
 }
 
 /// CVE-2025-14174: statelessly evaluate 2D/3D/`*RobustANGLE` texture upload using
-/// actual GL context `GL_UNPACK_IMAGE_HEIGHT` state.
+/// actual GL context `GL_UNPACK_IMAGE_HEIGHT` and `GL_UNPACK_SKIP_IMAGES` state.
 #[no_mangle]
 pub extern "C" fn shield_angle_evaluate_upload(
     width: i32,
     height: i32,
     depth: i32,
     actual_unpack_image_height: i32,
+    actual_unpack_skip_images: i32,
     has_pixels: bool,
-    is_robust: bool,
+    is_3d_cmd: bool,
 ) -> AngleGuardDecision {
     angle_guard::evaluate_angle_upload(
         width,
         height,
         depth,
         actual_unpack_image_height,
+        actual_unpack_skip_images,
         has_pixels,
-        is_robust,
+        is_3d_cmd,
     )
 }
 
@@ -239,11 +241,14 @@ mod tests {
         );
 
         let before = shield_angle_hit_count();
-        let d2d = shield_angle_evaluate_upload(128, 128, 1, 2, true, false);
+        let d2d = shield_angle_evaluate_upload(128, 128, 1, 2, 3, true, false);
         assert_eq!(d2d.action, 1);
         assert_eq!(d2d.saved_unpack_image_height, 2);
         assert_eq!(d2d.clamped_height, 0);
-        let d3d = shield_angle_evaluate_upload(128, 128, 4, 2, true, true);
+        assert_eq!(d2d.saved_unpack_skip_images, 3);
+        assert!(d2d.clamp_image_height);
+        assert!(d2d.clamp_skip_images);
+        let d3d = shield_angle_evaluate_upload(128, 128, 1, 2, 0, true, true);
         assert_eq!(d3d.action, 2);
         assert_eq!(shield_angle_hit_count(), before + 2);
 

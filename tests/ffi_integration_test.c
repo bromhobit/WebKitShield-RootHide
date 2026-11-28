@@ -68,58 +68,96 @@ static void test_angle_guard_cve_2025_14174(void) {
     uint64_t hits = shield_angle_hit_count();
     ShieldAngleGuardDecision d;
 
-    /* 2D upload (depth=1) with 0 < GL_UNPACK_IMAGE_HEIGHT < height -> clamp to 0 */
-    d = shield_angle_evaluate_upload(256, 256, 1, 1, true, false);
+    /* 2D upload with 0 < GL_UNPACK_IMAGE_HEIGHT < height -> clamp image_height only */
+    d = shield_angle_evaluate_upload(256, 256, 1, 1, 0, true, false);
     CHECK(d.action == SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT);
     CHECK(d.saved_unpack_image_height == 1);
     CHECK(d.clamped_height == 0);
+    CHECK(d.clamp_image_height);
+    CHECK(!d.clamp_skip_images);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
-    /* 3D upload (depth=4, robust or non-robust) -> reject without mutating GL state */
-    d = shield_angle_evaluate_upload(128, 128, 4, 2, true, true);
+    /* 2D upload with image_height > height (0be1fe5a48) -> clamp image_height to 0 */
+    d = shield_angle_evaluate_upload(64, 64, 1, 4096, 0, true, false);
+    CHECK(d.action == SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT);
+    CHECK(d.saved_unpack_image_height == 4096);
+    CHECK(d.clamp_image_height);
+    CHECK(!d.clamp_skip_images);
+    CHECK(shield_angle_hit_count() == hits + 1u);
+    hits++;
+
+    /* 2D upload with GL_UNPACK_SKIP_IMAGES > 0 -> clamp skip_images only */
+    d = shield_angle_evaluate_upload(64, 64, 1, 0, 5, true, false);
+    CHECK(d.action == SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT);
+    CHECK(d.saved_unpack_skip_images == 5);
+    CHECK(!d.clamp_image_height);
+    CHECK(d.clamp_skip_images);
+    CHECK(shield_angle_hit_count() == hits + 1u);
+    hits++;
+
+    /* 2D upload with both image_height > 0 and skip_images > 0 -> clamp both */
+    d = shield_angle_evaluate_upload(64, 64, 1, 128, 7, true, false);
+    CHECK(d.action == SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT);
+    CHECK(d.clamp_image_height && d.clamp_skip_images);
+    CHECK(d.saved_unpack_image_height == 128);
+    CHECK(d.saved_unpack_skip_images == 7);
+    CHECK(shield_angle_hit_count() == hits + 1u);
+    hits++;
+
+    /* 3D upload even with depth=1 and 0 < image_height < height -> reject */
+    d = shield_angle_evaluate_upload(128, 128, 1, 2, 0, true, true);
     CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
-    d = shield_angle_evaluate_upload(128, 128, 4, 2, true, false);
+    d = shield_angle_evaluate_upload(128, 128, 4, 2, 0, true, true);
     CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
     /* Unavailable ES3 unpack state (< 0) -> fail-closed reject */
-    d = shield_angle_evaluate_upload(64, 64, 1, -1, true, false);
+    d = shield_angle_evaluate_upload(64, 64, 1, -1, 0, true, false);
+    CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
+    CHECK(shield_angle_hit_count() == hits + 1u);
+    hits++;
+
+    d = shield_angle_evaluate_upload(64, 64, 1, 0, -1, true, false);
     CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
     /* Negative / zero dimensions & pixel-less uploads -> forwarded so ANGLE preserves GL errors */
-    d = shield_angle_evaluate_upload(-1, 64, 1, 1, true, false);
+    d = shield_angle_evaluate_upload(-1, 64, 1, 1, 1, true, false);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
-    d = shield_angle_evaluate_upload(64, -8, 1, -1, true, false);
+    d = shield_angle_evaluate_upload(64, -8, 1, -1, -1, true, false);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
-    d = shield_angle_evaluate_upload(64, 64, -2, 1, true, true);
+    d = shield_angle_evaluate_upload(64, 64, -2, 1, 1, true, true);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
-    d = shield_angle_evaluate_upload(128, 128, 4, 2, false, false);
+    d = shield_angle_evaluate_upload(128, 128, 4, 2, 2, false, true);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
-    d = shield_angle_evaluate_upload(0, 128, 4, 2, true, false);
+    d = shield_angle_evaluate_upload(0, 128, 4, 2, 0, true, true);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
     /* Safe GL_UNPACK_IMAGE_HEIGHT values */
-    d = shield_angle_evaluate_upload(128, 128, 4, 0, true, false);
+    d = shield_angle_evaluate_upload(64, 64, 1, 0, 0, true, false);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
-    d = shield_angle_evaluate_upload(128, 128, 4, 128, true, false);
+    d = shield_angle_evaluate_upload(128, 128, 4, 0, 2, true, true);
+    CHECK(d.action == SHIELD_ANGLE_ALLOW);
+    CHECK(shield_angle_hit_count() == hits);
+
+    d = shield_angle_evaluate_upload(128, 128, 4, 128, 0, true, true);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 }

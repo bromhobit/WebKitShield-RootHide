@@ -67,7 +67,7 @@ static void webkit_shield_ctor(void) {
         (void)shield_telemetry_ptr();
 
         os_log(shield_log(),
-               "Loaded in %{public}s (pid=%d, role=%u) — Dopamine 3 RootHide WebKitShield v0.3",
+               "Loaded in %{public}s (pid=%d, role=%u) — Dopamine 3 RootHide WebKitShield v0.3.1",
                cName, getpid(), role);
 
         if (role == SHIELD_PROC_GPU || role == SHIELD_PROC_WEBCONTENT) {

@@ -1,4 +1,4 @@
-# WebKitShield v0.3.0 — Dopamine 3 RootHide (iPhone 11 Pro / A13 arm64e, iOS 18.5 build 22F76)
+# WebKitShield v0.3.1 — Dopamine 3 RootHide (iPhone 11 Pro / A13 arm64e, iOS 18.5 build 22F76)
 THEOS_PACKAGE_SCHEME = roothide
 TARGET := iphone:clang:latest:15.0
 ARCHS := arm64 arm64e

@@ -1,6 +1,6 @@
 [package]
 name = "shield-core"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Minimal no_std Rust core for targeted WebKit/JavaScriptCore/ANGLE CVE backporting on Dopamine 3 RootHide (iOS 18.5 arm64e)"
 
