@@ -1,7 +1,6 @@
 //! Masked arm64e instruction pattern scanner for `dyld_shared_cache` slices.
 //!
-//! Used to locate stripped internal C++ functions inside `JavaScriptCore` / `WebCore`
-//! using an O(1) RVA hint fast-path with an anchor-word accelerated fallback scan.
+//! Offline matching with an optional RVA hint and an anchor-word scan.
 
 const INSN_PACIBSP: u32 = 0xD503_237F;
 const INSN_NOP: u32 = 0xD503_201F;
@@ -53,13 +52,13 @@ pub fn select_anchor_index(pattern: &[u32], mask: &[u32]) -> usize {
 }
 
 /// Scan `haystack` (4-byte aligned ARM64 instruction stream) for `pattern` with `mask`,
-/// checking `expected_rva` first in O(1) when provided (`expected_rva != usize::MAX`).
+/// checking a supplied `expected_rva` first when uniqueness is optional.
 ///
 /// Each element in `pattern` and `mask` is a 32-bit little-endian ARM64 instruction word.
 /// A word matches when `(instruction & mask[i]) == (pattern[i] & mask[i])`.
 ///
 /// Returns `Some(byte_offset)` from the start of `haystack`, or `None` if not found
-/// (or if multiple ambiguous matches exist in the fallback scan when `require_unique` is true).
+/// (or if multiple matches exist when `require_unique` is true).
 pub fn find_arm64_pattern_with_hint(
     haystack: &[u8],
     pattern: &[u32],
@@ -75,8 +74,14 @@ pub fn find_arm64_pattern_with_hint(
         return None;
     }
 
-    // O(1) hint fast-path.
-    if expected_rva != usize::MAX
+    let anchor_idx = select_anchor_index(pattern, mask);
+    let anchor_mask = mask[anchor_idx];
+    if anchor_mask == 0 {
+        return None;
+    }
+
+    if !require_unique
+        && expected_rva != usize::MAX
         && expected_rva % 4 == 0
         && expected_rva
             .checked_add(pat_bytes)
@@ -86,9 +91,6 @@ pub fn find_arm64_pattern_with_hint(
         return Some(expected_rva);
     }
 
-    // Fallback scan accelerated via the highest-selectivity anchor word.
-    let anchor_idx = select_anchor_index(pattern, mask);
-    let anchor_mask = mask[anchor_idx];
     let anchor_pat = pattern[anchor_idx] & anchor_mask;
 
     let word_count = haystack.len() / 4;
@@ -161,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_path_hits_expected_rva_even_when_duplicate_exists() {
+    fn a_matching_hint_cannot_override_required_uniqueness() {
         let code: [u32; 6] = [
             0xD503_237F, // offset 0
             0xD65F_0FFF, // offset 4
@@ -174,11 +176,12 @@ mod tests {
         let pat = [0xD503_237F, 0xD65F_0FFF];
         let mask = [0xFFFF_FFFF, 0xFFFF_FFFF];
 
-        // Even with require_unique=true and another copy at offset 0, expected_rva=16 returns immediately in O(1).
+        // Optional uniqueness preserves the hinted match.
         assert_eq!(
-            find_arm64_pattern_with_hint(&bytes, &pat, &mask, 16, true),
+            find_arm64_pattern_with_hint(&bytes, &pat, &mask, 16, false),
             Some(16)
         );
+        assert_eq!(find_arm64_pattern_with_hint(&bytes, &pat, &mask, 16, true), None);
     }
 
     #[test]
@@ -257,6 +260,7 @@ mod tests {
             find_arm64_pattern_with_hint(&bytes, &[1, 2], &[1], usize::MAX, true),
             None
         );
+        assert_eq!(find_arm64_pattern_with_hint(&bytes, &[0], &[0], 0, false), None);
         // 3 words = 12 bytes > 11 bytes available
         assert_eq!(
             find_arm64_pattern_with_hint(&bytes, &[0, 0, 0], &[0, 0, 0], usize::MAX, true),

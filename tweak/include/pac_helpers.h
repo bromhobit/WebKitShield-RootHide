@@ -23,8 +23,7 @@ typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
 }
 #endif
 
-// Resolve ElleKit / Substrate MSHookFunction dynamically via RTLD_DEFAULT so we
-// never hardcode jailbreak root paths (preserves RootHide randomized jbroot isolation).
+// Resolve the hook provider from the process, then try its configured runtime paths.
 static inline MSHookFunction_t shield_resolve_hook_fn(void) {
     static MSHookFunction_t cached = NULL;
     MSHookFunction_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -61,9 +60,8 @@ static inline MSHookFunction_t shield_resolve_hook_fn(void) {
     return fn;
 }
 
-// Pass function pointers directly to hook_fn without emitting local PAC signing
-// gadgets: dlsym results and local function pointers already carry valid signatures,
-// and ElleKit handles target stripping and trampoline signing internally.
+// The provider returns an original trampoline when it accepts a hook. A missing
+// trampoline is reported as an uncertain installation result to the caller.
 static inline bool shield_hook_function(void *target, void *replacement, void **original_out) {
     if (target == NULL || replacement == NULL) {
         return false;

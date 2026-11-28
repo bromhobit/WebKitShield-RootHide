@@ -19,10 +19,12 @@ extern void *shield_resolve_exported_symbol(const char *image_suffix, const char
 extern os_log_t shield_log(void);
 
 // OpenGL ES 3.0 constants
+static const uint32_t kGL_VERSION                     = 0x1F02u;
 static const uint32_t kGL_UNPACK_IMAGE_HEIGHT         = 0x806Eu;
 static const uint32_t kGL_PIXEL_UNPACK_BUFFER_BINDING = 0x88EFu;
 static const char    *kAngleImageSuffix               = "/libANGLE-shared.dylib";
 
+typedef const unsigned char *(*glGetString_t)(uint32_t name);
 typedef void (*glPixelStorei_t)(uint32_t pname, int32_t param);
 typedef void (*glGetIntegerv_t)(uint32_t pname, int32_t *data);
 
@@ -65,6 +67,7 @@ typedef void (*glTexSubImage3DRobustANGLE_t)(
     uint32_t format, uint32_t type, int32_t bufSize, const void *pixels);
 
 // Resolved helper entry points (NEVER hooked; only called to query/clamp/restore state).
+static glGetString_t   orig_glGetString   = NULL;
 static glPixelStorei_t orig_glPixelStorei = NULL;
 static glGetIntegerv_t orig_glGetIntegerv = NULL;
 
@@ -119,8 +122,20 @@ static inline void run_with_angle_upload_guard(
 
     tls_in_angle_guard = true;
 
+    // Only ES 3.x / WebGL 2 contexts support GL_UNPACK_IMAGE_HEIGHT and PBO queries.
+    // Skipping ES 2.0 / WebGL 1 and missing current contexts avoids spuriously
+    // dirtying glGetError() with GL_INVALID_ENUM / GL_INVALID_OPERATION.
+    if (orig_glGetString != NULL) {
+        const char *gl_ver = (const char *)orig_glGetString(kGL_VERSION);
+        if (gl_ver == NULL || !shield_angle_supports_unpack_queries(gl_ver)) {
+            call_orig();
+            tls_in_angle_guard = false;
+            return;
+        }
+    }
+
     const bool has_pixels = upload_has_pixel_source(pixels);
-    int32_t actual_unpack_h = 0;
+    int32_t actual_unpack_h = -1;
     if (orig_glGetIntegerv != NULL) {
         orig_glGetIntegerv(kGL_UNPACK_IMAGE_HEIGHT, &actual_unpack_h);
     }
@@ -347,6 +362,11 @@ static void try_install_angle_hooks_now(bool from_dyld_callback) {
         return;
     }
 
+    void *sym_get_str = resolve_angle_symbol(from_dyld_callback, "GL_GetString");
+    if (sym_get_str == NULL) {
+        sym_get_str = resolve_angle_symbol(from_dyld_callback, "glGetString");
+    }
+
     void *sym_pixel_store = resolve_angle_symbol(from_dyld_callback, "GL_PixelStorei");
     if (sym_pixel_store == NULL) {
         sym_pixel_store = resolve_angle_symbol(from_dyld_callback, "glPixelStorei");
@@ -386,7 +406,8 @@ static void try_install_angle_hooks_now(bool from_dyld_callback) {
     }
 
     // Set state helper pointers BEFORE installing upload hooks so hooks can immediately
-    // query GL_UNPACK_IMAGE_HEIGHT / GL_PIXEL_UNPACK_BUFFER_BINDING and clamp/restore.
+    // check GL_VERSION, query GL_UNPACK_IMAGE_HEIGHT / PBO binding, and clamp/restore.
+    orig_glGetString   = (glGetString_t)sym_get_str;
     orig_glPixelStorei = (glPixelStorei_t)sym_pixel_store;
     orig_glGetIntegerv = (glGetIntegerv_t)sym_get_int;
 
@@ -421,7 +442,7 @@ static void try_install_angle_hooks_now(bool from_dyld_callback) {
     if (all_ok && hooked_count > 0) {
         shield_mark_patch_active(SHIELD_PATCH_CVE_2025_14174_ANGLE);
         os_log(shield_log(),
-               "[CVE-2025-14174] Active: ANGLE Metal guard hooked %zu entry points (2D+3D+RobustANGLE, zero glPixelStorei hook)",
+               "[CVE-2025-14174] Active: ANGLE Metal guard hooked %zu entry points (2D+3D+RobustANGLE, ES3 check, zero glPixelStorei hook)",
                hooked_count);
     } else {
         os_log_error(shield_log(),

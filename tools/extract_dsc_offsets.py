@@ -1,29 +1,17 @@
 #!/usr/bin/env python3
-"""
-Extract and verify unique ARM64 instruction signatures from an iOS 18.5 (A13)
-Mach-O slice (__TEXT,__text) extracted from dyld_shared_cache.
+"""Inspect masked ARM64 instruction patterns in an extracted Mach-O image.
+
+The output describes matches in the supplied file for offline review. A unique
+match provides no evidence that a runtime mitigation is correct or effective.
 
 Examples:
   python3 tools/extract_dsc_offsets.py --selftest
-
-  python3 tools/extract_dsc_offsets.py \
-    --binary /path/to/JavaScriptCore_ios18_5_arm64e \
-    --offset 0x123456 \
-    --words 8 \
-    --cve CVE-2025-43529 \
-    --patch-kind wrapper
-
-  python3 tools/extract_dsc_offsets.py \
-    --binary /path/to/JavaScriptCore_ios18_5_arm64e \
-    --rva 0x123456 \
-    --words 8 \
-    --cve CVE-2025-31277 \
-    --patch-kind force_ret_true
+  python3 tools/extract_dsc_offsets.py --binary ./JavaScriptCore --offset 0x123456
 """
 
 import argparse
 import array
-import re
+import json
 import struct
 import sys
 from dataclasses import dataclass
@@ -39,10 +27,6 @@ LC_SEGMENT_64 = 0x19
 PACIBSP_WORD = 0xD503237F
 NOP_WORD = 0xD503201F
 
-PATCH_KIND_MAP = {
-    "wrapper": "SHIELD_DSC_PATCH_WRAPPER",
-    "force_ret_true": "SHIELD_DSC_PATCH_FORCE_RET_TRUE",
-}
 
 
 @dataclass(frozen=True)
@@ -331,74 +315,40 @@ def resolve_target_offsets(
     return file_offset, expected_rva
 
 
-def c_ident_from_cve(cve: str) -> str:
-    m = re.fullmatch(r"(?i)cve-(\d+)-(\d+)", cve.strip())
-    if m:
-        return f"Cve{m.group(1)}{m.group(2)}"
-    cleaned = re.sub(r"[^0-9A-Za-z_]", "", cve.strip())
-    if not cleaned or cleaned[0].isdigit():
-        cleaned = "Sig" + cleaned
-    return cleaned
-
-
-def format_c_signature(
+def format_report(
     *,
-    cve: str,
-    image_suffix: str,
     source_label: str,
     file_offset: int,
     expected_rva: int,
     pattern: List[int],
     masks: List[int],
-    patch_kind: str,
     hits: List[int],
-    sig_name: Optional[str] = None,
 ) -> str:
-    ident = c_ident_from_cve(cve)
-    pat_name = f"k{ident}Pattern"
-    mask_name = f"k{ident}Mask"
-    var_name = sig_name or f"kSig{ident}"
-    patch_enum = PATCH_KIND_MAP[patch_kind]
-    rva_suffix = "ull" if expected_rva > 0xFFFFFFFF else "u"
-    verified_flag = 1 if hits == [expected_rva] else 0
-
-    lines = [
-        f"// Generated for {cve} from {source_label} "
-        f"(__TEXT,__text file_off=0x{file_offset:x}, expected_rva=0x{expected_rva:x}, "
-        f"unique_matches={len(hits)})",
-        f"static const uint32_t {pat_name}[{len(pattern)}] = {{",
-        "    " + ", ".join(f"0x{w:08X}u" for w in pattern),
-        "};",
-        f"static const uint32_t {mask_name}[{len(masks)}] = {{",
-        "    " + ", ".join(f"0x{m:08X}u" for m in masks),
-        "};",
-        f"static const ShieldDscSignature {var_name} = {{",
-        f'    .cve_id       = "{cve}",',
-        f'    .image_suffix = "{image_suffix}",',
-        f"    .pattern      = {pat_name},",
-        f"    .mask         = {mask_name},",
-        f"    .word_count   = {len(pattern)},",
-        f"    .expected_rva = 0x{expected_rva:x}{rva_suffix},",
-        f"    .patch_kind   = {patch_enum},",
-        f"    .verified     = {verified_flag},",
-        "};",
-    ]
-    return "\n".join(lines)
+    return json.dumps(
+        {
+            "source": source_label,
+            "section": "__TEXT,__text",
+            "file_offset": f"0x{file_offset:x}",
+            "section_relative_offset": f"0x{expected_rva:x}",
+            "pattern_words": [f"0x{word:08x}" for word in pattern],
+            "mask_words": [f"0x{word:08x}" for word in masks],
+            "matching_section_offsets": [f"0x{hit:x}" for hit in hits],
+            "unique_in_supplied_image": hits == [expected_rva],
+            "match_count_capped_at_two": True,
+        },
+        indent=2,
+    )
 
 
 def extract_signature(
     raw_bytes: bytes,
     *,
-    cve: str,
-    image_suffix: str,
     words: int,
-    patch_kind: str,
     source_label: str,
     offset: Optional[int] = None,
     rva: Optional[int] = None,
     va: Optional[int] = None,
     text_rva: Optional[int] = None,
-    sig_name: Optional[str] = None,
 ) -> Tuple[str, int, int, List[int], List[int], List[int]]:
     if words <= 0:
         raise ValueError("--words must be a positive integer.")
@@ -422,19 +372,15 @@ def extract_signature(
     text_slice = macho[text.sect_offset : text.sect_offset + text.sect_size]
     hits = find_matches_in_text(text_slice, pattern, masks, max_hits=2)
 
-    c_code = format_c_signature(
-        cve=cve,
-        image_suffix=image_suffix,
+    report = format_report(
         source_label=source_label,
         file_offset=file_offset,
         expected_rva=expected_rva,
         pattern=pattern,
         masks=masks,
-        patch_kind=patch_kind,
         hits=hits,
-        sig_name=sig_name,
     )
-    return c_code, file_offset, expected_rva, pattern, masks, hits
+    return report, file_offset, expected_rva, pattern, masks, hits
 
 
 def _build_synthetic_macho64_arm64e(
@@ -584,12 +530,9 @@ def run_selftest() -> int:
     )
 
     # 1. Test --offset resolution & uniqueness
-    c_code, foff, erva, pat, masks, hits = extract_signature(
+    report, foff, erva, pat, masks, hits = extract_signature(
         macho,
-        cve="CVE-2025-43529",
-        image_suffix="/JavaScriptCore.framework/JavaScriptCore",
         words=8,
-        patch_kind="wrapper",
         source_label="synthetic_arm64e",
         offset=target_file_offset,
     )
@@ -598,9 +541,9 @@ def run_selftest() -> int:
     assert pat == target_insns
     assert masks == expected_masks
     assert hits == [target_rva], f"Expected unique hit [0x{target_rva:x}], got {hits}"
-    assert f".expected_rva = 0x{target_rva:x}u" in c_code
-    assert ".patch_kind   = SHIELD_DSC_PATCH_WRAPPER" in c_code
-    assert ".verified     = 1" in c_code
+    metadata = json.loads(report)
+    assert metadata["section_relative_offset"] == f"0x{target_rva:x}"
+    assert metadata["unique_in_supplied_image"] is True
 
     # 2. Test --rva (image-relative) & --va & --text-rva produce the exact same expected_rva
     for mode_kwargs in (
@@ -610,10 +553,7 @@ def run_selftest() -> int:
     ):
         _, foff2, erva2, _, _, hits2 = extract_signature(
             macho,
-            cve="CVE-2025-31277",
-            image_suffix="/JavaScriptCore.framework/JavaScriptCore",
-            words=8,
-            patch_kind="force_ret_true",
+                words=8,
             source_label="synthetic_arm64e",
             **mode_kwargs,
         )
@@ -641,17 +581,14 @@ def run_selftest() -> int:
         text_words=dup_words,
         seg_vmaddr=seg_vmaddr,
     )
-    c_dup, _, _, _, _, dup_hits = extract_signature(
+    duplicate_report, _, _, _, _, dup_hits = extract_signature(
         dup_macho,
-        cve="CVE-2025-43529",
-        image_suffix="/JavaScriptCore.framework/JavaScriptCore",
         words=8,
-        patch_kind="wrapper",
         source_label="synthetic_dup",
         offset=target_file_offset,
     )
     assert len(dup_hits) == 2 and dup_hits == [0x40, target_rva]
-    assert ".verified     = 0" in c_dup
+    assert json.loads(duplicate_report)["unique_in_supplied_image"] is False
 
     print(
         f"extract_dsc_offsets.py --selftest PASSED "
@@ -663,7 +600,7 @@ def run_selftest() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Generate unique ARM64 __TEXT,__text signature for WebKitShield"
+        description="Inspect masked ARM64 matches in an extracted Mach-O __TEXT,__text section"
     )
     ap.add_argument(
         "--selftest",
@@ -697,57 +634,36 @@ def main() -> int:
         default=8,
         help="Number of 32-bit ARM64 instructions (default: 8)",
     )
-    ap.add_argument("--cve", help="CVE label (e.g. CVE-2025-43529)")
-    ap.add_argument(
-        "--image-suffix",
-        default="/JavaScriptCore.framework/JavaScriptCore",
-        help="dyld image path suffix for ShieldDscSignature (default: /JavaScriptCore.framework/JavaScriptCore)",
-    )
-    ap.add_argument(
-        "--patch-kind",
-        choices=sorted(PATCH_KIND_MAP.keys()),
-        default="wrapper",
-        help="Patch behavior kind (default: wrapper)",
-    )
-    ap.add_argument(
-        "--sig-name",
-        default=None,
-        help="Optional C symbol name for emitted ShieldDscSignature",
-    )
     args = ap.parse_args()
 
     if args.selftest:
         return run_selftest()
 
-    if not args.binary or not args.cve:
-        ap.error("--binary and --cve are required unless --selftest is specified.")
+    if not args.binary:
+        ap.error("--binary is required unless --selftest is specified.")
     if not any(v is not None for v in (args.offset, args.rva, args.va, args.text_rva)):
         ap.error("One of --offset, --rva, --va, or --text-rva is required.")
 
     raw_bytes = Path(args.binary).read_bytes()
     try:
-        c_code, _foff, _erva, _pat, _masks, hits = extract_signature(
+        report, _foff, _erva, _pat, _masks, hits = extract_signature(
             raw_bytes,
-            cve=args.cve,
-            image_suffix=args.image_suffix,
             words=args.words,
-            patch_kind=args.patch_kind,
             source_label=args.binary,
             offset=int(args.offset, 0) if args.offset is not None else None,
             rva=int(args.rva, 0) if args.rva is not None else None,
             va=int(args.va, 0) if args.va is not None else None,
             text_rva=int(args.text_rva, 0) if args.text_rva is not None else None,
-            sig_name=args.sig_name,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(c_code)
+    print(report)
     if len(hits) != 1:
         print(
-            f"WARNING: pattern matched {len(hits)} locations in __TEXT,__text! "
-            "Increase --words until unique_matches==1.",
+            f"Pattern matched {len(hits)} locations in __TEXT,__text. "
+            "The output is for offline inspection only.",
             file=sys.stderr,
         )
         return 2

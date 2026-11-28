@@ -34,10 +34,30 @@ typedef struct {
     int32_t  clamped_height;
 } ShieldAngleGuardDecision;
 
+#define SHIELD_TELEMETRY_MAGIC 0x574B534800030000ULL
+
+typedef struct {
+    uint64_t magic;
+    uint32_t active_patches;
+    uint32_t process_role;
+    uint64_t angle_hits;
+    uint64_t regexp_atom_clears;
+} ShieldTelemetry;
+
+extern const ShieldTelemetry SHIELD_TELEMETRY;
+
 uint32_t shield_init_for_process(const char *proc_name);
+bool     shield_is_supported_system(
+    int64_t major,
+    int64_t minor,
+    int64_t patch,
+    const uint8_t *build,
+    size_t build_len
+);
 void     shield_mark_patch_active(uint32_t patch_bit);
 uint32_t shield_active_patches_mask(void);
 
+bool     shield_angle_supports_unpack_queries(const char *version);
 ShieldAngleGuardDecision shield_angle_evaluate_upload(
     int32_t width,
     int32_t height,
@@ -47,6 +67,18 @@ ShieldAngleGuardDecision shield_angle_evaluate_upload(
     bool    is_robust
 );
 uint64_t shield_angle_hit_count(void);
+
+bool     shield_should_clear_yarr_global_atom(
+    uint16_t flags,
+    uint8_t  error_code,
+    uint8_t  specific_pattern,
+    bool     has_atom_ptr,
+    uint32_t atom_len,
+    uint32_t pattern_len
+);
+void     shield_record_regexp_atom_clear(void);
+uint64_t shield_regexp_atom_cleared_count(void);
+const ShieldTelemetry *shield_telemetry_ptr(void);
 
 size_t shield_find_arm64_pattern_with_hint(
     const uint8_t  *base,

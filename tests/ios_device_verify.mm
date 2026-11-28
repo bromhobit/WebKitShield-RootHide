@@ -30,8 +30,26 @@ static void *resolve_sym(void *handle, const char *a, const char *b) {
 
 static bool probe_str(void *handle, const char *name_a, const char *name_b) {
     void *s = resolve_sym(handle, name_a, name_b);
-    printf("  SYM %-28s : %s (%p)\n", name_a, s ? "FOUND" : "MISSING", s);
+    printf("  SYM %-32s : %s (%p)\n", name_a, s ? "FOUND" : "MISSING", s);
     return s != NULL;
+}
+
+static bool read_jscell_indexing_type(JSGlobalContextRef ctx, JSValueRef val, uint8_t *out_type) {
+    if (!ctx || !val || !out_type || !JSValueIsObject(ctx, val)) {
+        return false;
+    }
+    uint8_t header[8] = {};
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(),
+                          (vm_address_t)(uintptr_t)val,
+                          sizeof(header),
+                          (vm_address_t)header,
+                          &got) != KERN_SUCCESS || got != sizeof(header)) {
+        return false;
+    }
+    // JSCell::m_indexingTypeAndMisc resides at offset +0x04; lower 5 bits = IndexingType.
+    *out_type = header[4] & 0x1Fu;
+    return true;
 }
 
 typedef void *EGLDisplay;
@@ -58,7 +76,56 @@ typedef void (*glTexImage2D_t)(uint32_t, int32_t, int32_t, int32_t, int32_t, int
 typedef void (*glTexImage2DRobust_t)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, int32_t, const void *);
 typedef void (*glTexImage3DRobust_t)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, int32_t, const void *);
 
-static int run_jsc_tests(void) {
+static int eval_array_check(
+    JSGlobalContextRef ctx,
+    const char *label,
+    const char *js_expr,
+    bool test_sparse_write
+) {
+    JSStringRef s = JSStringCreateWithUTF8CString(js_expr);
+    JSValueRef exc = NULL;
+    JSValueRef val = JSEvaluateScript(ctx, s, NULL, NULL, 1, &exc);
+    JSStringRelease(s);
+    if (exc != NULL || !val || !JSValueIsArray(ctx, val)) {
+        printf("FAIL: %s did not return an Array (exc=%p val=%p)\n", label, exc, val);
+        return 1;
+    }
+    uint8_t idx_type = 0;
+    if (!read_jscell_indexing_type(ctx, val, &idx_type)) {
+        printf("FAIL: %s failed to read JSCell indexingType\n", label);
+        return 1;
+    }
+    printf("  [CVE-2025-31277] %-28s -> indexingType=0x%02x (%s)\n",
+           label, idx_type,
+           (idx_type == 0x0d) ? "ArrayWithSlowPutArrayStorage SAFE" :
+           (idx_type == 0x09) ? "ArrayWithContiguous VULNERABLE!" : "OTHER");
+    if (idx_type != 0x0du) {
+        printf("FAIL: %s expected indexingType 0x0d BEFORE sparse write, got 0x%02x\n",
+               label, idx_type);
+        return 1;
+    }
+    if (test_sparse_write) {
+        JSObjectRef globalObj = JSContextGetGlobalObject(ctx);
+        JSStringRef propName = JSStringCreateWithUTF8CString("__arr");
+        JSObjectSetProperty(ctx, globalObj, propName, val, kJSPropertyAttributeNone, &exc);
+        JSStringRelease(propName);
+        if (exc != NULL) {
+            printf("FAIL: %s setting globalThis.__arr threw exception\n", label);
+            return 1;
+        }
+        JSStringRef s_sparse = JSStringCreateWithUTF8CString(
+            "globalThis.__arr[41530] = globalThis.__arr; delete globalThis.__arr;");
+        JSEvaluateScript(ctx, s_sparse, NULL, NULL, 1, &exc);
+        JSStringRelease(s_sparse);
+        if (exc != NULL) {
+            printf("FAIL: %s sparse write threw exception\n", label);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_jsc_tests(uint64_t (*atom_clears_fn)(void)) {
     printf("\n[JSC] Creating JSContextGroup + JSGlobalContext (triggers Options::initialize + permanentlyFreeze)...\n");
     JSContextGroupRef group = JSContextGroupCreate();
     JSGlobalContextRef ctx = JSGlobalContextCreateInGroup(group, NULL);
@@ -90,12 +157,12 @@ static int run_jsc_tests(void) {
     double val = JSValueToNumber(ctx, res, &exc);
     printf("[JSC] Hot loop 5M iters result=%.0f in %.2f ms (Baseline+DFG JIT active)\n", val, t1 - t0);
 
-    // 2. CVE-2025-43529 Phi/Upsilon store-barrier trigger pattern under GC pressure
+    // 2. CVE-2025-43529 store-barrier + GC pressure check
     const char *poc_src =
         "(function(){"
         "  let sink = new Array(256);"
         "  let garbage = [];"
-        "  function triggerUAF(flag, iter) {"
+        "  function runIter(flag, iter) {"
         "    let A = { p0: 0x41414141, p1: 1.1, p2: 2.2 };"
         "    sink[iter & 255] = A;"
         "    let a = new Date(1111);"
@@ -113,7 +180,7 @@ static int run_jsc_tests(void) {
         "  }"
         "  let total = 0;"
         "  for (let i = 0; i < 15000; i++) {"
-        "    total += triggerUAF((i & 1) === 0, i);"
+        "    total += runIter((i & 1) === 0, i);"
         "  }"
         "  return total;"
         "})();";
@@ -123,14 +190,70 @@ static int run_jsc_tests(void) {
     double p1 = now_ms();
     JSStringRelease(s_poc);
     if (exc != NULL) {
-        printf("FAIL: CVE-2025-43529 PoC script threw exception\n");
+        printf("FAIL: CVE-2025-43529 check script threw exception\n");
         JSGlobalContextRelease(ctx);
         JSContextGroupRelease(group);
         return 1;
     }
     double poc_num = JSValueToNumber(ctx, poc_res, &exc);
-    printf("[JSC] CVE-2025-43529 15k Phi/Upsilon+GC stress survived cleanly (sum=%.1f, %.2f ms)\n",
+    printf("[JSC] CVE-2025-43529 15k store-barrier+GC check survived cleanly (sum=%.1f, %.2f ms)\n",
            poc_num, p1 - p0);
+
+    // 3. CVE-2025-31277 regression checks after haveABadTime()
+    printf("\n[JSC] Running CVE-2025-31277 haveABadTime + RegExp matchGlobal checks...\n");
+    const uint64_t clears_before = atom_clears_fn ? atom_clears_fn() : 0;
+
+    const char *badtime_setup =
+        "Object.defineProperty(Array.prototype, 0, { set() {}, configurable: true });";
+    JSStringRef s_bad = JSStringCreateWithUTF8CString(badtime_setup);
+    JSEvaluateScript(ctx, s_bad, NULL, NULL, 1, &exc);
+    JSStringRelease(s_bad);
+    if (exc != NULL) {
+        printf("FAIL: haveABadTime setup threw exception\n");
+        JSGlobalContextRelease(ctx);
+        JSContextGroupRelease(group);
+        return 1;
+    }
+
+    int rc = 0;
+    rc |= eval_array_check(ctx, "reference [1, 2]", "[1, 2]", false);
+    rc |= eval_array_check(ctx,
+                           "Case A literal /e/g",
+                           "(function(){ let a = 'size'.match(/e/g); if (!a || a.length !== 1 || a[0] !== 'e') throw 'bad A'; return a; })()",
+                           true);
+    rc |= eval_array_check(ctx,
+                           "Case B .test()+.match(/k/g)",
+                           "(function(){ let r = /k/g; if (!r.test('kk')) throw 'bad test'; let b = 'kk'.match(r); if (!b || b.length !== 2 || b[0] !== 'k') throw 'bad B'; return b; })()",
+                           true);
+    rc |= eval_array_check(ctx,
+                           "Case C rope substring /e/g",
+                           "(function(){ let s = ('0123456789' + 'size').slice(10); let c = s.match(/e/g); if (!c || c.length !== 1 || c[0] !== 'e') throw 'bad C'; return c; })()",
+                           true);
+    rc |= eval_array_check(ctx,
+                           "Case D new RegExp+.exec",
+                           "(function(){ let r = new RegExp('m', 'g'); if (!r.exec('mm')) throw 'bad exec'; r.lastIndex = 0; let d = 'mm'.match(r); if (!d || d.length !== 2 || d[0] !== 'm') throw 'bad D'; return d; })()",
+                           true);
+
+    const uint64_t clears_mid = atom_clears_fn ? atom_clears_fn() : 0;
+
+    // Non-global sanity check: must preserve semantics and NOT increment atom clears.
+    rc |= eval_array_check(ctx,
+                           "Non-global /e/ untouched",
+                           "(function(){ let m = 'size'.match(/e/); if (!m || m.length !== 1 || m[0] !== 'e') throw 'bad nonglobal'; return m; })()",
+                           false);
+
+    const uint64_t clears_after = atom_clears_fn ? atom_clears_fn() : 0;
+    printf("  [CVE-2025-31277] regexp_atom_clears: %llu -> %llu (after non-global: %llu)\n",
+           (unsigned long long)clears_before,
+           (unsigned long long)clears_mid,
+           (unsigned long long)clears_after);
+
+    if (rc != 0 || clears_mid <= clears_before || clears_after != clears_mid) {
+        printf("FAIL: CVE-2025-31277 live verification failed (rc=%d)\n", rc);
+        JSGlobalContextRelease(ctx);
+        JSContextGroupRelease(group);
+        return 1;
+    }
 
     JSGlobalContextRelease(ctx);
     JSContextGroupRelease(group);
@@ -254,7 +377,7 @@ static void run_angle_live_test(void *angle_h, uint64_t (*hit_count_fn)(void)) {
         printf("FAIL: ANGLE live CVE-2025-14174 guard assertion failed!\n");
         exit(2);
     }
-    printf("[ANGLE] Live CVE-2025-14174 2D+3D clamp + -1 desync bypass immunity + state restore PASSED!\n");
+    printf("[ANGLE] Live CVE-2025-14174 2D+3D guard + -1 desync bypass immunity + state restore PASSED!\n");
 
     if (p_terminate) p_terminate(dpy);
 }
@@ -262,7 +385,7 @@ static void run_angle_live_test(void *angle_h, uint64_t (*hit_count_fn)(void)) {
 static int run_inproc(const char *dylib_path) {
     NSString *procName = [[NSProcessInfo processInfo] processName];
     const char *cProc = procName ? [procName UTF8String] : "";
-    printf("=== WebKitShield On-Device Verify (--inproc) ===\n");
+    printf("=== WebKitShield On-Device Verify v0.3 (--inproc) ===\n");
     printf("processName=%s pid=%d\n", cProc, getpid());
 
     void *jsc_h = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore", RTLD_NOW | RTLD_GLOBAL);
@@ -270,10 +393,13 @@ static int run_inproc(const char *dylib_path) {
     printf("Preload JSC=%p libANGLE=%p\n", jsc_h, ang_h);
 
     printf("\n[Symbol Audit: JavaScriptCore]\n");
-    bool has_jsc_init = probe_str(jsc_h, "_ZN3JSC7Options10initializeEv", NULL);
-    bool has_jsc_set  = probe_str(jsc_h, "_ZN3JSC7Options10setOptionsEPKc", NULL);
+    bool has_jsc_init  = probe_str(jsc_h, "_ZN3JSC7Options10initializeEv", NULL);
+    bool has_jsc_set   = probe_str(jsc_h, "_ZN3JSC7Options10setOptionsEPKc", NULL);
+    bool has_yarr_ctor = probe_str(jsc_h, "_ZN3JSC4Yarr11YarrPatternC1EN3WTF10StringViewENS2_9OptionSetINS0_5FlagsEEERNS0_9ErrorCodeE", NULL);
+    bool has_str_dest  = probe_str(jsc_h, "_ZN3WTF10StringImpl7destroyEPS0_", NULL);
 
     printf("\n[Symbol Audit: libANGLE-shared.dylib]\n");
+    probe_str(ang_h, "GL_GetString", "glGetString");
     probe_str(ang_h, "GL_PixelStorei", "glPixelStorei");
     probe_str(ang_h, "GL_GetIntegerv", "glGetIntegerv");
     probe_str(ang_h, "GL_TexImage2D", "glTexImage2D");
@@ -292,8 +418,9 @@ static int run_inproc(const char *dylib_path) {
         return 1;
     }
 
-    auto mask_fn = (uint32_t (*)(void))dlsym(tweak_h, "shield_active_patches_mask");
-    auto hits_fn = (uint64_t (*)(void))dlsym(tweak_h, "shield_angle_hit_count");
+    auto mask_fn        = (uint32_t (*)(void))dlsym(tweak_h, "shield_active_patches_mask");
+    auto hits_fn        = (uint64_t (*)(void))dlsym(tweak_h, "shield_angle_hit_count");
+    auto atom_clears_fn = (uint64_t (*)(void))dlsym(tweak_h, "shield_regexp_atom_cleared_count");
     if (!mask_fn) {
         printf("FAIL: shield_active_patches_mask symbol missing\n");
         return 1;
@@ -325,8 +452,13 @@ static int run_inproc(const char *dylib_path) {
         printf("FAIL: CVE-2025-43529 mitigation not active despite JSC::Options symbols present!\n");
         return 1;
     }
+    if (has_yarr_ctor && has_str_dest &&
+        (mask & SHIELD_PATCH_CVE_2025_31277_WEBKIT) == 0) {
+        printf("FAIL: CVE-2025-31277 mitigation not active despite YarrPattern/StringImpl symbols present!\n");
+        return 1;
+    }
 
-    if (run_jsc_tests() != 0) {
+    if (run_jsc_tests(atom_clears_fn) != 0) {
         return 1;
     }
     run_angle_live_test(ang_h, hits_fn);
@@ -335,7 +467,7 @@ static int run_inproc(const char *dylib_path) {
     return 0;
 }
 
-static int inspect_pid(int target_pid) {
+static int inspect_pid(int target_pid, const char *local_dylib_path) {
     task_t task = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(mach_task_self(), target_pid, &task);
     if (kr != KERN_SUCCESS) {
@@ -377,6 +509,7 @@ static int inspect_pid(int target_pid) {
     }
 
     bool found_shield = false;
+    uintptr_t remote_shield_base = 0;
     for (uint32_t i = 0; i < n; i++) {
         char path[512] = {};
         vm_size_t plen = 0;
@@ -390,10 +523,48 @@ static int inspect_pid(int target_pid) {
             }
             if (strstr(path, "WebKitShield")) {
                 found_shield = true;
+                remote_shield_base = (uintptr_t)arr[i].imageLoadAddress;
             }
         }
     }
     printf("inspect_pid(%d): WebKitShield_loaded=%s\n", target_pid, found_shield ? "YES" : "NO");
+
+    if (found_shield && remote_shield_base != 0 && local_dylib_path != NULL) {
+        void *h = dlopen(local_dylib_path, RTLD_NOW);
+        if (!h) {
+            printf("inspect_pid(%d): dlopen(%s) failed: %s\n", target_pid, local_dylib_path, dlerror());
+        } else {
+            void *sym = dlsym(h, "SHIELD_TELEMETRY");
+            Dl_info dli = {};
+            if (sym && dladdr(sym, &dli) != 0 && dli.dli_fbase != NULL) {
+                uintptr_t sym_offset = (uintptr_t)sym - (uintptr_t)dli.dli_fbase;
+                ShieldTelemetry tel = {};
+                vm_size_t tsz = 0;
+                kern_return_t tkr = vm_read_overwrite(
+                    task,
+                    (vm_address_t)(remote_shield_base + sym_offset),
+                    sizeof(tel),
+                    (vm_address_t)&tel,
+                    &tsz
+                );
+                if (tkr == KERN_SUCCESS && tsz == sizeof(tel)) {
+                    printf("inspect_pid(%d): telemetry magic=0x%llx mask=0x%x role=%u angle_hits=%llu regexp_atom_clears=%llu\n",
+                           target_pid,
+                           (unsigned long long)tel.magic,
+                           tel.active_patches,
+                           tel.process_role,
+                           (unsigned long long)tel.angle_hits,
+                           (unsigned long long)tel.regexp_atom_clears);
+                } else {
+                    printf("inspect_pid(%d): telemetry vm_read_overwrite failed (kr=%d, tsz=%zu)\n",
+                           target_pid, tkr, (size_t)tsz);
+                }
+            } else {
+                printf("inspect_pid(%d): SHIELD_TELEMETRY symbol unavailable in %s\n", target_pid, local_dylib_path);
+            }
+        }
+    }
+
     free(arr);
     return 0;
 }
@@ -404,9 +575,10 @@ int main(int argc, char **argv) {
             return run_inproc(argv[2]);
         }
         if (argc >= 3 && strcmp(argv[1], "--inspect-pid") == 0) {
-            return inspect_pid(atoi(argv[2]));
+            const char *local_dylib = (argc >= 4) ? argv[3] : NULL;
+            return inspect_pid(atoi(argv[2]), local_dylib);
         }
-        fprintf(stderr, "Usage: %s --inproc <dylib> | --inspect-pid <pid>\n", argv[0]);
+        fprintf(stderr, "Usage: %s --inproc <dylib> | --inspect-pid <pid> [local_dylib]\n", argv[0]);
         return 2;
     }
 }

@@ -7,14 +7,22 @@
 //! Setting `0 < GL_UNPACK_IMAGE_HEIGHT < height` causes an undersized staging
 //! buffer and a heap out-of-bounds write during upload.
 //!
-//! Stateless v0.2 mitigation:
-//! Instead of maintaining a mutable per-thread shadow state table for
-//! `glPixelStorei` (which could be desynced via `GL_UNPACK_IMAGE_HEIGHT = -1` or
-//! `eglMakeCurrent` context switches), the C/Obj-C++ hook queries the real
-//! active context's `GL_UNPACK_IMAGE_HEIGHT` via `orig_glGetIntegerv` and passes
-//! it to `evaluate_angle_upload`.
+//! Stateless v0.3 mitigation:
+//! - Before querying `GL_UNPACK_IMAGE_HEIGHT`, the C hook checks `GL_VERSION` starts
+//!   with `"OpenGL ES 3."` (WebGL 2 / ES 3.x) so ES 2.0 / WebGL 1 contexts never
+//!   receive `GL_INVALID_ENUM` from querying `0x806E`.
+//! - Negative or zero dimensions and pixel-less uploads are forwarded untouched so
+//!   ANGLE preserves standard OpenGL validation and `glGetError()` semantics.
+//! - Unavailable ES 3.x unpack state (`actual_unpack_image_height < 0`) fails closed.
+//! - When `0 < actual_unpack_image_height < height`:
+//!   * `depth == 1` (2D uploads): GLES 3.0 ignores `UNPACK_IMAGE_HEIGHT`; temporarily
+//!     clamp to `0`, invoke original, and restore saved value.
+//!   * `depth > 1` (3D uploads): reject cleanly without mutating GL state, blocking
+//!     both Metal staging heap OOB write and unvalidated client OOB read.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+
+use crate::jsc_guard::SHIELD_TELEMETRY;
 
 /// Action returned to the C hook before calling original ANGLE upload entry points.
 #[repr(u32)]
@@ -22,11 +30,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub enum AngleUploadAction {
     /// Safe to proceed directly to original ANGLE call.
     Allow = 0,
-    /// Vulnerable `0 < actual_unpack_image_height < height` detected:
+    /// Vulnerable `0 < actual_unpack_image_height < height` on a 2D upload:
     /// C hook must set `GL_UNPACK_IMAGE_HEIGHT = clamped_height`, invoke original,
     /// then restore `GL_UNPACK_IMAGE_HEIGHT = saved_unpack_image_height`.
     ClampUnpackImageHeight = 1,
-    /// Malformed dimensions or unvalidated 3D OOB read/write hazard:
+    /// Unavailable unpack state or unsafe 3D overlapping-slice upload:
     /// reject without invoking original ANGLE call.
     RejectInvalidValue = 2,
 }
@@ -38,8 +46,6 @@ pub struct AngleGuardDecision {
     pub saved_unpack_image_height: i32,
     pub clamped_height: i32,
 }
-
-static BLOCKED_OR_CLAMPED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 const fn allow_decision() -> AngleGuardDecision {
@@ -59,47 +65,41 @@ const fn reject_decision() -> AngleGuardDecision {
     }
 }
 
-/// Evaluate a 2D/3D/RobustANGLE texture upload against CVE-2025-14174.
-///
-/// - Negative dimensions are rejected immediately with `RejectInvalidValue`.
-/// - Uploads without pixel source (`!has_pixels`) or zero dimensions are allowed.
-/// - When `0 < actual_unpack_image_height < height`:
-///   * `depth == 1`: clamp `GL_UNPACK_IMAGE_HEIGHT` to `0` (tells GLES/ANGLE to use `height`).
-///   * `depth > 1 && is_robust`: clamp `GL_UNPACK_IMAGE_HEIGHT` to `height` (`RobustANGLE`
-///     validates `bufSize >= depth * height * rowPitch`, while Metal allocates `height * rowPitch`).
-///   * `depth > 1 && !is_robust`: reject with `RejectInvalidValue` to prevent both the
-///     Metal heap OOB write and an unvalidated client OOB read.
+/// Accept only OpenGL ES 3.x contexts where `GL_UNPACK_IMAGE_HEIGHT` is valid.
+pub fn supports_unpack_queries(version: &[u8]) -> bool {
+    version.starts_with(b"OpenGL ES 3.")
+        && version
+            .get(b"OpenGL ES 3.".len())
+            .is_some_and(u8::is_ascii_digit)
+}
+
+/// Evaluate a 2D/3D/`*RobustANGLE` texture upload against CVE-2025-14174.
 pub fn evaluate_angle_upload(
     width: i32,
     height: i32,
     depth: i32,
     actual_unpack_image_height: i32,
     has_pixels: bool,
-    is_robust: bool,
+    _is_robust: bool,
 ) -> AngleGuardDecision {
-    if width < 0 || height < 0 || depth < 0 {
-        BLOCKED_OR_CLAMPED_COUNT.fetch_add(1, Ordering::Relaxed);
-        return reject_decision();
-    }
-
-    if !has_pixels || width == 0 || height == 0 || depth == 0 {
+    // Preserve standard ANGLE/GLES GL_INVALID_VALUE validation and no-op handling.
+    if width <= 0 || height <= 0 || depth <= 0 || !has_pixels {
         return allow_decision();
     }
 
+    // Fail closed if ES 3.x GL_UNPACK_IMAGE_HEIGHT state could not be read.
+    if actual_unpack_image_height < 0 {
+        SHIELD_TELEMETRY.angle_hits.fetch_add(1, Ordering::Relaxed);
+        return reject_decision();
+    }
+
     if actual_unpack_image_height > 0 && actual_unpack_image_height < height {
-        BLOCKED_OR_CLAMPED_COUNT.fetch_add(1, Ordering::Relaxed);
+        SHIELD_TELEMETRY.angle_hits.fetch_add(1, Ordering::Relaxed);
         if depth == 1 {
             return AngleGuardDecision {
                 action: AngleUploadAction::ClampUnpackImageHeight as u32,
                 saved_unpack_image_height: actual_unpack_image_height,
                 clamped_height: 0,
-            };
-        }
-        if is_robust {
-            return AngleGuardDecision {
-                action: AngleUploadAction::ClampUnpackImageHeight as u32,
-                saved_unpack_image_height: actual_unpack_image_height,
-                clamped_height: height,
             };
         }
         return reject_decision();
@@ -110,7 +110,7 @@ pub fn evaluate_angle_upload(
 
 /// Total number of uploads clamped or rejected by the ANGLE guard.
 pub fn mitigation_hit_count() -> u64 {
-    BLOCKED_OR_CLAMPED_COUNT.load(Ordering::Relaxed)
+    SHIELD_TELEMETRY.angle_hits.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -118,31 +118,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_default_unpack_image_height_2d_and_3d() {
+    fn recognizes_only_es3_prefix() {
+        assert!(supports_unpack_queries(b"OpenGL ES 3.0 (ANGLE)"));
+        assert!(supports_unpack_queries(b"OpenGL ES 3.2"));
+        assert!(!supports_unpack_queries(b"OpenGL ES 2.0"));
+        assert!(!supports_unpack_queries(b"OpenGL ES 3.x"));
+        assert!(!supports_unpack_queries(b"OpenGL ES 30"));
+        assert!(!supports_unpack_queries(b""));
+    }
+
+    #[test]
+    fn preserves_normal_gl_validation_and_empty_uploads() {
+        let before = mitigation_hit_count();
+        for (w, h, d, pixels) in [
+            (-1, 32, 1, true),
+            (64, -1, 2, true),
+            (64, 64, -1, false),
+            (0, 32, 1, true),
+            (32, 0, 1, true),
+            (32, 32, 0, true),
+            (32, 32, 4, false),
+        ] {
+            assert_eq!(
+                evaluate_angle_upload(w, h, d, 1, pixels, false).action,
+                AngleUploadAction::Allow as u32
+            );
+            assert_eq!(
+                evaluate_angle_upload(w, h, d, -1, pixels, true).action,
+                AngleUploadAction::Allow as u32
+            );
+        }
+        assert_eq!(mitigation_hit_count(), before);
+    }
+
+    #[test]
+    fn allows_safe_unpack_heights() {
+        let before = mitigation_hit_count();
         assert_eq!(
             evaluate_angle_upload(64, 64, 1, 0, true, false).action,
             AngleUploadAction::Allow as u32
         );
         assert_eq!(
-            evaluate_angle_upload(64, 64, 4, 0, true, false).action,
-            AngleUploadAction::Allow as u32
-        );
-        assert_eq!(
-            evaluate_angle_upload(64, 64, 4, 0, true, true).action,
-            AngleUploadAction::Allow as u32
-        );
-    }
-
-    #[test]
-    fn allows_unpack_image_height_ge_height() {
-        assert_eq!(
             evaluate_angle_upload(64, 64, 4, 64, true, false).action,
             AngleUploadAction::Allow as u32
         );
         assert_eq!(
-            evaluate_angle_upload(64, 64, 4, 128, true, false).action,
+            evaluate_angle_upload(64, 64, 4, 128, true, true).action,
             AngleUploadAction::Allow as u32
         );
+        assert_eq!(mitigation_hit_count(), before);
     }
 
     #[test]
@@ -157,83 +181,35 @@ mod tests {
                 clamped_height: 0,
             }
         );
-        assert!(mitigation_hit_count() > before);
-    }
+        assert_eq!(mitigation_hit_count(), before + 1);
 
-    #[test]
-    fn clamps_1_slice_robust_upload_to_zero() {
-        let decision = evaluate_angle_upload(128, 128, 1, 16, true, true);
+        let decision_robust = evaluate_angle_upload(128, 128, 1, 16, true, true);
         assert_eq!(
-            decision,
+            decision_robust,
             AngleGuardDecision {
                 action: AngleUploadAction::ClampUnpackImageHeight as u32,
                 saved_unpack_image_height: 16,
                 clamped_height: 0,
             }
         );
+        assert_eq!(mitigation_hit_count(), before + 2);
     }
 
     #[test]
-    fn clamps_3d_robust_upload_to_height() {
-        let before = mitigation_hit_count();
-        let decision = evaluate_angle_upload(128, 128, 4, 2, true, true);
-        assert_eq!(
-            decision,
-            AngleGuardDecision {
-                action: AngleUploadAction::ClampUnpackImageHeight as u32,
-                saved_unpack_image_height: 2,
-                clamped_height: 128,
-            }
-        );
-        assert!(mitigation_hit_count() > before);
-    }
-
-    #[test]
-    fn rejects_3d_non_robust_upload_when_vulnerable() {
-        let before = mitigation_hit_count();
-        let decision = evaluate_angle_upload(128, 128, 4, 2, true, false);
-        assert_eq!(
-            decision.action,
-            AngleUploadAction::RejectInvalidValue as u32
-        );
-        assert!(mitigation_hit_count() > before);
-    }
-
-    #[test]
-    fn rejects_negative_dimensions() {
+    fn rejects_3d_short_unpack_height_and_unavailable_state() {
         let before = mitigation_hit_count();
         assert_eq!(
-            evaluate_angle_upload(-1, 64, 1, 0, false, false).action,
+            evaluate_angle_upload(128, 128, 4, 2, true, false).action,
             AngleUploadAction::RejectInvalidValue as u32
         );
         assert_eq!(
-            evaluate_angle_upload(64, -1, 2, 0, true, true).action,
+            evaluate_angle_upload(128, 128, 4, 2, true, true).action,
             AngleUploadAction::RejectInvalidValue as u32
         );
         assert_eq!(
-            evaluate_angle_upload(64, 64, -1, 0, true, false).action,
+            evaluate_angle_upload(64, 64, 1, -1, true, false).action,
             AngleUploadAction::RejectInvalidValue as u32
         );
-        assert!(mitigation_hit_count() > before);
-    }
-
-    #[test]
-    fn allows_zero_dimensions_or_no_pixels() {
-        assert_eq!(
-            evaluate_angle_upload(64, 256, 4, 1, false, false).action,
-            AngleUploadAction::Allow as u32
-        );
-        assert_eq!(
-            evaluate_angle_upload(0, 256, 4, 1, true, false).action,
-            AngleUploadAction::Allow as u32
-        );
-        assert_eq!(
-            evaluate_angle_upload(64, 0, 4, 1, true, false).action,
-            AngleUploadAction::Allow as u32
-        );
-        assert_eq!(
-            evaluate_angle_upload(64, 256, 0, 1, true, false).action,
-            AngleUploadAction::Allow as u32
-        );
+        assert_eq!(mitigation_hit_count(), before + 3);
     }
 }

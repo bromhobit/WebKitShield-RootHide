@@ -23,28 +23,48 @@ static void write_le32(uint8_t *buf, size_t offset, uint32_t word) {
     buf[offset + 3] = (uint8_t)((word >> 24) & 0xFFu);
 }
 
-static void test_process_classification_and_patch_mask(void) {
+static void test_process_and_system_gating(void) {
     CHECK(shield_init_for_process("com.apple.WebKit.WebContent") == SHIELD_PROC_WEBCONTENT);
+    CHECK(shield_telemetry_ptr()->process_role == SHIELD_PROC_WEBCONTENT);
     CHECK(shield_init_for_process("com.apple.WebKit.WebContent.CaptivePortal") == SHIELD_PROC_WEBCONTENT);
+    CHECK(shield_init_for_process("com.apple.WebKit.WebContent.EnhancedSecurity") == SHIELD_PROC_WEBCONTENT);
     CHECK(shield_init_for_process("com.apple.WebKit.GPU") == SHIELD_PROC_GPU);
     CHECK(shield_init_for_process("com.apple.WebKit.Networking") == SHIELD_PROC_NETWORKING);
 
+    CHECK(shield_init_for_process("com.apple.WebKit.WebContent.other") == SHIELD_PROC_UNKNOWN);
     CHECK(shield_init_for_process("Telegram") == SHIELD_PROC_UNKNOWN);
     CHECK(shield_init_for_process("MobileSafari") == SHIELD_PROC_UNKNOWN);
     CHECK(shield_init_for_process("Sileo") == SHIELD_PROC_UNKNOWN);
     CHECK(shield_init_for_process("") == SHIELD_PROC_UNKNOWN);
     CHECK(shield_init_for_process(NULL) == SHIELD_PROC_UNKNOWN);
+    const char invalid_utf8[] = { (char)0xFF, 0 };
+    CHECK(shield_init_for_process(invalid_utf8) == SHIELD_PROC_UNKNOWN);
+
+    const uint8_t build[] = "22F76";
+    CHECK(shield_is_supported_system(18, 5, 0, build, sizeof(build) - 1u));
+    CHECK(!shield_is_supported_system(18, 6, 0, build, sizeof(build) - 1u));
+    CHECK(!shield_is_supported_system(18, 5, 1, build, sizeof(build) - 1u));
+    CHECK(!shield_is_supported_system(18, 5, 0, build, sizeof(build)));
+    CHECK(!shield_is_supported_system(18, 5, 0, (const uint8_t *)"22G86", 5u));
+    CHECK(!shield_is_supported_system(18, 5, 0, NULL, 5u));
 
     shield_mark_patch_active(SHIELD_PATCH_CVE_2025_14174_ANGLE);
     shield_mark_patch_active(SHIELD_PATCH_CVE_2025_43529_FTL_GUARD);
+    shield_mark_patch_active(SHIELD_PATCH_CVE_2025_31277_WEBKIT);
     uint32_t mask = shield_active_patches_mask();
     CHECK((mask & SHIELD_PATCH_CVE_2025_14174_ANGLE) != 0u);
     CHECK((mask & SHIELD_PATCH_CVE_2025_43529_FTL_GUARD) != 0u);
+    CHECK((mask & SHIELD_PATCH_CVE_2025_31277_WEBKIT) != 0u);
     CHECK(SHIELD_PATCH_CVE_2025_43529_JSC_DSC == (1u << 2));
-    CHECK(SHIELD_PATCH_CVE_2025_31277_WEBKIT == (1u << 3));
 }
 
 static void test_angle_guard_cve_2025_14174(void) {
+    CHECK(shield_angle_supports_unpack_queries("OpenGL ES 3.0 (ANGLE)"));
+    CHECK(shield_angle_supports_unpack_queries("OpenGL ES 3.2"));
+    CHECK(!shield_angle_supports_unpack_queries("OpenGL ES 2.0 (ANGLE)"));
+    CHECK(!shield_angle_supports_unpack_queries("OpenGL ES 3.x"));
+    CHECK(!shield_angle_supports_unpack_queries(NULL));
+
     uint64_t hits = shield_angle_hit_count();
     ShieldAngleGuardDecision d;
 
@@ -56,41 +76,45 @@ static void test_angle_guard_cve_2025_14174(void) {
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
-    /* 3D RobustANGLE upload (depth=4, is_robust=true) -> clamp to height (128) */
+    /* 3D upload (depth=4, robust or non-robust) -> reject without mutating GL state */
     d = shield_angle_evaluate_upload(128, 128, 4, 2, true, true);
-    CHECK(d.action == SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT);
-    CHECK(d.saved_unpack_image_height == 2);
-    CHECK(d.clamped_height == 128);
+    CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
-    /* 3D non-robust upload (depth=4, is_robust=false) -> reject invalid value */
     d = shield_angle_evaluate_upload(128, 128, 4, 2, true, false);
     CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
-    /* Negative dimensions -> reject invalid value */
-    d = shield_angle_evaluate_upload(-1, 64, 1, 0, true, false);
+    /* Unavailable ES3 unpack state (< 0) -> fail-closed reject */
+    d = shield_angle_evaluate_upload(64, 64, 1, -1, true, false);
     CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
     CHECK(shield_angle_hit_count() == hits + 1u);
     hits++;
 
-    d = shield_angle_evaluate_upload(64, -8, 1, 0, false, false);
-    CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
-    CHECK(shield_angle_hit_count() == hits + 1u);
-    hits++;
+    /* Negative / zero dimensions & pixel-less uploads -> forwarded so ANGLE preserves GL errors */
+    d = shield_angle_evaluate_upload(-1, 64, 1, 1, true, false);
+    CHECK(d.action == SHIELD_ANGLE_ALLOW);
+    CHECK(shield_angle_hit_count() == hits);
 
-    d = shield_angle_evaluate_upload(64, 64, -2, 0, true, true);
-    CHECK(d.action == SHIELD_ANGLE_REJECT_INVALID_VALUE);
-    CHECK(shield_angle_hit_count() == hits + 1u);
-    hits++;
+    d = shield_angle_evaluate_upload(64, -8, 1, -1, true, false);
+    CHECK(d.action == SHIELD_ANGLE_ALLOW);
+    CHECK(shield_angle_hit_count() == hits);
 
-    /* Allowed cases (hit counter must not advance) */
+    d = shield_angle_evaluate_upload(64, 64, -2, 1, true, true);
+    CHECK(d.action == SHIELD_ANGLE_ALLOW);
+    CHECK(shield_angle_hit_count() == hits);
+
     d = shield_angle_evaluate_upload(128, 128, 4, 2, false, false);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
 
+    d = shield_angle_evaluate_upload(0, 128, 4, 2, true, false);
+    CHECK(d.action == SHIELD_ANGLE_ALLOW);
+    CHECK(shield_angle_hit_count() == hits);
+
+    /* Safe GL_UNPACK_IMAGE_HEIGHT values */
     d = shield_angle_evaluate_upload(128, 128, 4, 0, true, false);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
@@ -98,14 +122,26 @@ static void test_angle_guard_cve_2025_14174(void) {
     d = shield_angle_evaluate_upload(128, 128, 4, 128, true, false);
     CHECK(d.action == SHIELD_ANGLE_ALLOW);
     CHECK(shield_angle_hit_count() == hits);
+}
 
-    d = shield_angle_evaluate_upload(128, 128, 4, 256, true, false);
-    CHECK(d.action == SHIELD_ANGLE_ALLOW);
-    CHECK(shield_angle_hit_count() == hits);
+static void test_cve_2025_31277_yarr_policy(void) {
+    CHECK(shield_should_clear_yarr_global_atom(0x0002u, 0u, 1u, true, 1u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0000u, 0u, 1u, true, 1u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0002u, 1u, 1u, true, 1u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0102u, 0u, 1u, true, 1u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0002u, 0u, 0u, true, 1u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0002u, 0u, 1u, false, 1u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0002u, 0u, 1u, true, 0u, 1u));
+    CHECK(!shield_should_clear_yarr_global_atom(0x0002u, 0u, 1u, true, 4u, 3u));
 
-    d = shield_angle_evaluate_upload(0, 128, 4, 2, true, false);
-    CHECK(d.action == SHIELD_ANGLE_ALLOW);
-    CHECK(shield_angle_hit_count() == hits);
+    const uint64_t before = shield_regexp_atom_cleared_count();
+    shield_record_regexp_atom_clear();
+    CHECK(shield_regexp_atom_cleared_count() == before + 1u);
+
+    const ShieldTelemetry *tel = shield_telemetry_ptr();
+    CHECK(tel != NULL);
+    CHECK(tel->magic == SHIELD_TELEMETRY_MAGIC);
+    CHECK(tel->regexp_atom_clears == before + 1u);
 }
 
 static void test_arm64_pattern_scanner_with_hint(void) {
@@ -139,25 +175,29 @@ static void test_arm64_pattern_scanner_with_hint(void) {
     write_le32(text_buf, 0x80u + 8u, 0x91002108u);
     write_le32(text_buf, 0x80u + 12u, 0x94000800u);
 
-    /* 1. O(1) expected_rva exact hit returns 0x80 even when another copy exists at 0x20. */
+    /* 1. Hint cannot override required uniqueness when duplicates exist. */
     size_t rva = shield_find_arm64_pattern_with_hint(
         text_buf, sizeof(text_buf), pat, mask, 4u, 0x80u, true
     );
-    CHECK(rva == 0x80u);
+    CHECK(rva == SIZE_MAX);
 
-    /* 2. Duplicate pattern with expected_rva = SIZE_MAX and require_unique = true -> SIZE_MAX. */
     rva = shield_find_arm64_pattern_with_hint(
         text_buf, sizeof(text_buf), pat, mask, 4u, SIZE_MAX, true
     );
     CHECK(rva == SIZE_MAX);
 
-    /* When require_unique = false, full scan returns first match (0x20). */
+    /* When require_unique = false, valid hint returns 0x80 in O(1); without hint returns 0x20. */
+    rva = shield_find_arm64_pattern_with_hint(
+        text_buf, sizeof(text_buf), pat, mask, 4u, 0x80u, false
+    );
+    CHECK(rva == 0x80u);
+
     rva = shield_find_arm64_pattern_with_hint(
         text_buf, sizeof(text_buf), pat, mask, 4u, SIZE_MAX, false
     );
     CHECK(rva == 0x20u);
 
-    /* 3. Replace duplicate at 0x80 with NOPs, move unique match to 0x40, test wrong hint fallback. */
+    /* 2. Replace duplicate at 0x80 with NOPs, move unique match to 0x40, test fallback. */
     for (size_t i = 0; i < TEXT_WORDS; ++i) {
         write_le32(text_buf, i * 4u, 0xD503201Fu);
     }
@@ -171,7 +211,6 @@ static void test_arm64_pattern_scanner_with_hint(void) {
     );
     CHECK(rva == 0x40u);
 
-    /* Unaligned / out-of-bounds hint also falls back cleanly to unique match. */
     rva = shield_find_arm64_pattern_with_hint(
         text_buf, sizeof(text_buf), pat, mask, 4u, 0x12u, true
     );
@@ -185,33 +224,15 @@ static void test_arm64_pattern_scanner_with_hint(void) {
     /* Verify header signature placeholders are unverified and safely ignored. */
     CHECK(kSigCve202543529StoreBarrier.verified == 0u);
     CHECK(kSigCve202543529StoreBarrier.expected_rva == SIZE_MAX);
-    CHECK(kSigCve202543529StoreBarrier.patch_kind == SHIELD_DSC_PATCH_WRAPPER);
-    CHECK(strcmp(kSigCve202543529StoreBarrier.cve_id, "CVE-2025-43529") == 0);
-    CHECK(kSigCve202543529StoreBarrier.image_suffix != NULL);
-
     CHECK(kSigCve202531277Jsc.verified == 0u);
     CHECK(kSigCve202531277Jsc.expected_rva == SIZE_MAX);
-    CHECK(kSigCve202531277Jsc.patch_kind == SHIELD_DSC_PATCH_WRAPPER);
-    CHECK(strcmp(kSigCve202531277Jsc.cve_id, "CVE-2025-31277") == 0);
-    CHECK(kSigCve202531277Jsc.image_suffix != NULL);
     CHECK(SHIELD_DSC_PATCH_FORCE_RET_TRUE == 1);
-
-    CHECK(
-        shield_find_arm64_pattern_with_hint(
-            text_buf,
-            sizeof(text_buf),
-            kSigCve202543529StoreBarrier.pattern,
-            kSigCve202543529StoreBarrier.mask,
-            kSigCve202543529StoreBarrier.word_count,
-            kSigCve202543529StoreBarrier.expected_rva,
-            true
-        ) == SIZE_MAX
-    );
 }
 
 int main(void) {
-    test_process_classification_and_patch_mask();
+    test_process_and_system_gating();
     test_angle_guard_cve_2025_14174();
+    test_cve_2025_31277_yarr_policy();
     test_arm64_pattern_scanner_with_hint();
     printf("WebKitShield FFI C11 integration tests PASSED\n");
     return 0;

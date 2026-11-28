@@ -9,14 +9,12 @@
 			<string>com.apple.WebKit.WebContent</string>
 			<string>com.apple.WebKit.WebContent.CaptivePortal</string>
 			<string>com.apple.WebKit.GPU</string>
-			<string>com.apple.WebKit.Networking</string>
 		</array>
 		<key>Executables</key>
 		<array>
 			<string>com.apple.WebKit.WebContent</string>
 			<string>com.apple.WebKit.WebContent.CaptivePortal</string>
 			<string>com.apple.WebKit.GPU</string>
-			<string>com.apple.WebKit.Networking</string>
 		</array>
 	</dict>
 </dict>

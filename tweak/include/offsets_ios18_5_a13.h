@@ -11,9 +11,12 @@
 // - CVE-2025-43529 (JSC FTL SSA Phi/Upsilon escape UAF) is mitigated out-of-the-box
 //   via the pre-permanentlyFreeze FTL guard (--useFTLJIT=false), keeping LLInt,
 //   Baseline JIT, DFG JIT, and WebAssembly JIT active with zero hardcoded offsets.
+// - CVE-2025-31277 (JSC tryCreateContiguousArrayWithPattern / haveABadTime) is
+//   mitigated out-of-the-box via exported Yarr::YarrPattern constructor hooks with
+//   runtime flags layout verification, keeping Yarr JIT active.
 // - Populate verified ARM64 instruction signatures and __TEXT,__text RVAs below
 //   using `tools/extract_dsc_offsets.py` against your iOS 18.5 A13 JavaScriptCore
-//   binary to activate O(1) DSC binary patching without hooking unverified addresses.
+//   binary to activate optional O(1) DSC binary patching.
 
 enum ShieldDscPatchKind {
     SHIELD_DSC_PATCH_WRAPPER        = 0,
