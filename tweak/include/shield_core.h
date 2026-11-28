@@ -1,0 +1,63 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum ShieldProcessRole {
+    SHIELD_PROC_UNKNOWN    = 0,
+    SHIELD_PROC_WEBCONTENT = 1,
+    SHIELD_PROC_GPU        = 2,
+    SHIELD_PROC_NETWORKING = 3,
+};
+
+enum ShieldPatchBit {
+    SHIELD_PATCH_CVE_2025_14174_ANGLE     = (1u << 0),
+    SHIELD_PATCH_CVE_2025_43529_FTL_GUARD = (1u << 1),
+    SHIELD_PATCH_CVE_2025_43529_JSC_DSC   = (1u << 2),
+    SHIELD_PATCH_CVE_2025_31277_WEBKIT    = (1u << 3),
+};
+
+enum ShieldAngleAction {
+    SHIELD_ANGLE_ALLOW                   = 0,
+    SHIELD_ANGLE_CLAMP_UNPACK_IMG_HEIGHT = 1,
+    SHIELD_ANGLE_REJECT_INVALID_VALUE    = 2,
+};
+
+typedef struct {
+    uint32_t action;
+    int32_t  saved_unpack_image_height;
+    int32_t  clamped_height;
+} ShieldAngleGuardDecision;
+
+uint32_t shield_init_for_process(const char *proc_name);
+void     shield_mark_patch_active(uint32_t patch_bit);
+uint32_t shield_active_patches_mask(void);
+
+ShieldAngleGuardDecision shield_angle_evaluate_upload(
+    int32_t width,
+    int32_t height,
+    int32_t depth,
+    int32_t actual_unpack_image_height,
+    bool    has_pixels,
+    bool    is_robust
+);
+uint64_t shield_angle_hit_count(void);
+
+size_t shield_find_arm64_pattern_with_hint(
+    const uint8_t  *base,
+    size_t          len,
+    const uint32_t *pattern,
+    const uint32_t *mask,
+    size_t          word_count,
+    size_t          expected_rva,
+    bool            require_unique
+);
+
+#ifdef __cplusplus
+}
+#endif

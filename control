@@ -1,0 +1,9 @@
+Package: com.shield.webkit.roothide
+Name: WebKitShield (DarkSword Backport)
+Version: 0.2.0
+Architecture: iphoneos-arm64e
+Description: Lean targeted WebKit/JavaScriptCore/ANGLE security backports for iOS 18.5 (A13) on Dopamine 3 RootHide. Includes stateless CVE-2025-14174 ANGLE 2D/3D/RobustANGLE protection, out-of-the-box CVE-2025-43529 JSC FTL guard (preserving Baseline/DFG/Wasm JIT), no_std Rust core, RootHide blacklist isolation, and kkearsword kernel compatibility.
+Maintainer: WebKitShield
+Author: WebKitShield
+Section: Security
+Depends: ellekit | mobilesubstrate

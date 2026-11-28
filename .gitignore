@@ -1,0 +1,10 @@
+crates/shield-core/target/
+.theos/
+packages/
+**/__pycache__/
+*.pyc
+*.deb
+*.o
+*.a
+*.dylib
+.DS_Store
