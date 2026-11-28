@@ -1,6 +1,6 @@
 # WebKitShield v0.3 (Dopamine 3 RootHide — iOS 18.5 / A13)
 
-Компактный защитный твик с точечным бэкпортом браузерных исправлений WebKit / JavaScriptCore / ANGLE для **iPhone 11 Pro (`arm64e`)**, **iOS 18.5 (`22F76`)**, **Dopamine 3 RootHide** (с активацией джейлбрейка через **`kkearsword`** / ClearSword).
+Компактный защитный твик с точечным бэкпортом браузерных исправлений WebKit / JavaScriptCore / ANGLE для **iPhone 11 Pro (`arm64e`)**, **iOS 18.5 (`22F76`)**, **Dopamine 3 RootHide** (с активацией джейлбрейка через **ClearSword**).
 
 ---
 
@@ -24,7 +24,7 @@
    - Твик загружается **только** в `com.apple.WebKit.WebContent`, `com.apple.WebKit.WebContent.CaptivePortal` и `com.apple.WebKit.GPU` (без `com.apple.WebKit.Networking`).
    - Обычные приложения (`Telegram`, `MobileSafari`, банковские/государственные клиенты, `Sileo`) не входят в фильтр; если дylib окажется в постороннем процессе, `shield_init_for_process()` сразу завершит работу без хуков.
    - Встроенный браузер `WKWebView` / Mini Apps внутри Telegram исполняют JS и WebGL в отдельных XPC-сервисах `WebContent`/`GPU`, поэтому **Telegram остаётся в blacklist RootHide**, а его веб-контент защищён.
-   - Совместимо с повторной активацией Dopamine 3 через **`kkearsword`**: ноль ядерных хуков, ноль жёстких путей `/var/jb`, динамическое разрешение ElleKit/Substrate через `dlsym`.
+   - Совместимо с повторной активацией Dopamine 3 через **ClearSword**: ноль ядерных хуков, ноль жёстких путей `/var/jb`, динамическое разрешение ElleKit/Substrate через `dlsym`.
 
 ---
 
@@ -92,4 +92,4 @@ export THEOS=~/theos
 
 - **Точный охват браузерного этапа:** WebKitShield закрывает три конкретные уязвимости на iOS `18.5` (`22F76`) — `CVE-2025-14174` (ANGLE Metal), `CVE-2025-43529` (FTL JIT) и `CVE-2025-31277` (RegExp global-atom fast path). Твик не закрывает другие ошибки WebKit/WebCore, исправленные в iOS 18.6+, и для неизвестных уязвимостей браузера не заменяет Lockdown Mode или обновление ОС при высокой модели угроз.
 - **Консервативная политика для 3D-текстур:** для 3D-загрузок при `0 < GL_UNPACK_IMAGE_HEIGHT < height` (включая `*RobustANGLE`) вызов отклоняется без мутации состояния GL; для 2D (`depth == 1`) значение временно сбрасывается в `0` и восстанавливается.
-- **Границы системы (RootHide / `kkearsword`):** твик намеренно не модифицирует `dyld` (`CVE-2026-20700`) и ядро XNU (`CVE-2025-43510`, `CVE-2025-43520`), чтобы не нарушить повторную активацию Dopamine 3 RootHide через `kkearsword`.
+- **Границы системы (RootHide / ClearSword):** твик намеренно не модифицирует `dyld` (`CVE-2026-20700`) и ядро XNU (`CVE-2025-43510`, `CVE-2025-43520`), чтобы не нарушить повторную активацию Dopamine 3 RootHide через ClearSword.
